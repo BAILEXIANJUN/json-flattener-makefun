@@ -6,6 +6,46 @@ const filename = fs.readdirSync(input)[0];
 const src = fs.readFileSync(input + '/' + filename);
 const dest = output + '/' + filename.slice(0, -3) + '.out';
 
+// A 4 KiB input has fewer than 1,366 rows and 683 leaves. Even with
+// disjoint columns the table fits comfortably in a single string.
+function smallTable() {
+  function csv(text) {
+    return /[",\n\r]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
+  }
+
+  const names = new Set();
+  function visit(obj, prefix, cells) {
+    for (const key of Object.keys(obj)) {
+      const name = prefix + key;
+      const v = obj[key];
+      if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+        visit(v, name + '.', cells);
+      } else {
+        names.add(name);
+        const text = typeof v === 'string' ? v : v === null ? '' : JSON.stringify(v);
+        cells.set(name, csv(text));
+      }
+    }
+  }
+
+  const rows = JSON.parse(src).map(obj => {
+    const cells = new Map();
+    visit(obj, '', cells);
+    return cells;
+  });
+  const keys = Array.from(names).sort();
+  let result = keys.map(csv).join(',') + '\n';
+  for (const cells of rows) {
+    result += keys.map(key => cells.get(key)).join(',') + '\n';
+  }
+  fs.writeFileSync(dest, result);
+}
+
+if (src.length <= 4096) {
+  smallTable();
+  return;
+}
+
 // Each process serves one file. Compiling the hot loops to the highest
 // tier can cost more than it saves on a short scan. Leave V8 alone for
 // tiny inputs (module loading dominates) and for long-running loops.
@@ -22,10 +62,12 @@ function shortScan(bytes) {
     if (bytes[i] === 92 && bytes[i + 1] === 117 &&
         bytes[i + 2] === 48 && bytes[i + 3] === 48 && bytes[i + 4] < 56) {
       work -= 5;
+      // The estimate only decreases. Later escapes cannot reverse this decision.
+      if (bytes.length * work <= budget * sample) return true;
       i += 5;
     }
   }
-  return bytes.length * work <= budget * sample;
+  return false;
 }
 
 if (shortScan(src)) require('node:v8').setFlagsFromString('--no-opt');
@@ -272,6 +314,9 @@ function writeHeader(fd, names) {
 function writeRows(fd, names) {
   // Each row uses N - 1 commas and one LF, or just LF for no columns.
   const stride = Math.max(1, names.length);
+  // A plain typed-array view lets long cells use bulk copies without
+  // allocating a second byte buffer or constructing a Buffer per cell.
+  const bytes = new Uint8Array(data.buffer, data.byteOffset, data.length);
   let first = 0;
   while (first < row) {
     // A sparse input can expand to many times its original size.
@@ -280,7 +325,7 @@ function writeRows(fd, names) {
     while (limit < row && size + stride + widths[limit] <= 16 * 1024 * 1024) {
       size += stride + widths[limit++];
     }
-    const result = Buffer.alloc(size, 44);
+    const result = new Uint8Array(size).fill(44);
     let offset = 0;
     for (let r = first; r < limit; r++) {
       const length = widths[r] + stride;
@@ -302,7 +347,7 @@ function writeRows(fd, names) {
         if (end - start <= 64) {
           for (let k = start; k < end; k++) result[p++] = data[k];
         } else {
-          data.copy(result, p, start, end);
+          result.set(bytes.subarray(start, end), p);
         }
         widths[r] += end - start;
         j = cells[j];
